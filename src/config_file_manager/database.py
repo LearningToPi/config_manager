@@ -1,7 +1,10 @@
 from collections.abc import Iterable
 from logging_handler import INFO
 from typing import Any, Callable
+from threading import Lock
 import json
+import pymysql
+import sqlite3
 from .config import ConfigDict, ConfigList
 from .crypto import encrypt_data, decrypt_data
 from .config_json import ConfigJsonEncoder
@@ -166,6 +169,8 @@ class ConfigManagerDB(ConfigDict):
     def __init__(self, *args, database:str, table:str='kv', db_type:str=MYSQL, log_level=INFO, encryption_key:bytes|None=None, encryption_key_file:str|None=None, encryption_format:str='Fernet', **kwargs):
         super().__init__(log_level=log_level)
         self._log_level = log_level
+        self._db_lock = Lock()
+        self._db_kwargs, self._database = kwargs, database
         self._table, self._db_type = table, db_type
         self._encryption_key, self._encryption_format = encryption_key, encryption_format
 
@@ -173,28 +178,31 @@ class ConfigManagerDB(ConfigDict):
             with open(encryption_key_file, 'rb') as input_file:
                 self._encryption_key = input_file.read()
 
+        self.connect(*args)
+
+
+    def connect(self, *args):
         # init connection to database
-        if db_type == MYSQL: # MYSQL and MARIADB
-            try:
-                import pymysql
-                self._logger.debug(f"Connecting to database {kwargs.get('host')}, {database}...")
-                self._db_conn = pymysql.connect(database=database, cursorclass=pymysql.cursors.DictCursor, **kwargs)
-                if not self.connected():
-                    raise DBConnectError("Database not connected")
-            except Exception as e:
-                raise DBConnectError(f"Database connection error: {e.__class__.__name__}: {e}") from e
-        elif db_type == SQLITE3:
-            try:
-                import sqlite3
-                self._logger.debug(f"Connecting to SQLITE3 database {database}")
-                self._db_conn = sqlite3.connect(database=database, **kwargs)
-                self._db_file = database
-                if not self._db_conn:
-                    raise DBConnectError("Database not connected")
-            except Exception as e:
-                raise DBConnectError(f"Database connection error: {e.__class__.__name__}: {e}") from e
-        else:
-            raise ValueError(f"DB Type '{db_type}' not known. {SUPPORTED_DB_TYPES}")
+        with self._db_lock:
+            if self._db_type == MYSQL: # MYSQL and MARIADB
+                try:
+                    self._logger.debug(f"Connecting to database {self._db_kwargs.get('host')}, {self._database}...")
+                    self._db_conn = pymysql.connect(database=self._database, cursorclass=pymysql.cursors.DictCursor, **self._db_kwargs)
+                    if not self.connected():
+                        raise DBConnectError("Database not connected")
+                except Exception as e:
+                    raise DBConnectError(f"Database connection error: {e.__class__.__name__}: {e}") from e
+            elif self._db_type == SQLITE3:
+                try:
+                    self._logger.debug(f"Connecting to SQLITE3 database {self._database}")
+                    self._db_conn = sqlite3.connect(database=self._database, **self._db_kwargs)
+                    self._db_file = self._database
+                    if not self._db_conn:
+                        raise DBConnectError("Database not connected")
+                except Exception as e:
+                    raise DBConnectError(f"Database connection error: {e.__class__.__name__}: {e}") from e
+            else:
+                raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
 
         # check that the table format is correct
         self.check_table()
@@ -223,27 +231,21 @@ class ConfigManagerDB(ConfigDict):
 
     def create_table(self, table:str):
         ''' Create a table in the database on the MYSQL server.  NOTE: This implies that the user account used has sufficient priviledges to create tables. '''
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            rows = cursor.execute(CREATE_TABLE[MYSQL].format(table=table))
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                cursor = self._db_conn.cursor()
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+            else:
+                raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+
+            rows = cursor.execute(CREATE_TABLE[self._db_type].format(table=table))
             cursor.close()
             self._logger.debug(f"DB_CREATE: affected rows: {rows}")
             self._logger.info(f"Table '{table}' created. Switching to new table.")
             self._table = table
-            self.check_table(create_table=False)
-            return
-        elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(CREATE_TABLE[SQLITE3].format(table=table))
-            rows = cursor.rowcount
-            cursor.close()
-            self._logger.debug(f"DB_CREATE: affected rows: {rows}")
-            self._logger.info(f"Table '{table}' created. Switching to new table.")
-            self._table = table
-            self.check_table(create_table=False)
-            return
-        
-        raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+
+        self.check_table(create_table=False)
 
     def switch_table(self, table:str):
         ''' Switch the config manager to point to a new table '''
@@ -257,27 +259,43 @@ class ConfigManagerDB(ConfigDict):
             raise e
 
     def check_table(self, create_table=True) -> bool:
-        ''' Check the DB connection and vierfy that the table is formatted as expected '''
-        if self._db_type == MYSQL:
-            import pymysql
-            try:
+        ''' Check the DB connection and verify that the table is formatted as expected '''
+        missing_table = False
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                try:
+                    cursor = self._db_conn.cursor()
+                    rows = cursor.execute(CHECK_TABLE[MYSQL].format(table=self._table))
+                    results = cursor.fetchall()
+                    cursor.close()
+                except pymysql.err.ProgrammingError as e:
+                    if 'Table' in str(e) and "doesn't exist" in str(e) and create_table:
+                        missing_table = True
+                    else:
+                        raise e
+            elif self._db_type == SQLITE3:
                 cursor = self._db_conn.cursor()
-                rows = cursor.execute(CHECK_TABLE[MYSQL].format(table=self._table))
+                cursor.execute(CHECK_TABLE[SQLITE3].format(table=self._table))
+                rows = cursor.rowcount
                 results = cursor.fetchall()
-            except pymysql.err.ProgrammingError as e:
-                if 'Table' in str(e) and "doesn't exist" in str(e) and create_table:
-                    self.create_table(self._table)
-                    return self.check_table(create_table=False)
-                else:
-                    raise e
-            cursor.close()
-            self._logger.debug(f"DB_CHECK: table: {self._table}, columns: {rows}, data: {results}")
-            if rows == 0 and create_table:
-                self.create_table(self._table)
-                return self.check_table(create_table=False)
+                cursor.close()
+            else:
+                raise DBTableFormatError(f"Unsupported DB type: {self._db_type}")
+
+        if missing_table:
+            self.create_table(self._table)
+            return self.check_table(create_table=False)
+
+        self._logger.debug(f"DB_CHECK: table: {self._table}, columns: {rows}, data: {results}")
+
+        if rows <= 0 and create_table:
+            self.create_table(self._table)
+            return self.check_table(create_table=False)
+        k = v = encrypted = cast = False
+
+        if self._db_type == MYSQL:
             if rows != 4:
                 raise DBTableFormatError(f"MYSQL/MARIADB table '{self._table}' should have 3 columns and has {rows}")
-            k = v = encrypted = cast = False
             for row in results:
                 if {key: value for key, value in row.items() if key in CHECK_TABLE_K[MYSQL]} == CHECK_TABLE_K[MYSQL]:
                     k = True
@@ -289,32 +307,20 @@ class ConfigManagerDB(ConfigDict):
                     encrypted = True
             if not k:
                 raise DBTableFormatError(f"DB table '{self._table}' must have 3 columns (k, v, encrypted). 'k' column returned "
-                                         f"{[x for x in results if x.get('Field') == 'k']} and should be {CHECK_TABLE_K[MYSQL]}")
+                                            f"{[x for x in results if x.get('Field') == 'k']} and should be {CHECK_TABLE_K[MYSQL]}")
             if not v:
                 raise DBTableFormatError(f"DB table '{self._table}' must have 3 columns (k, v, encrypted). 'v' column returned "
-                                         f"{[x for x in results if x.get('Field') == 'v']} and should be {CHECK_TABLE_V[MYSQL]}")
+                                            f"{[x for x in results if x.get('Field') == 'v']} and should be {CHECK_TABLE_V[MYSQL]}")
             if not cast:
                 raise DBTableFormatError(f"DB table '{self._table}' must have 3 columns (k, v, encrypted). 'cast' column returned "
-                                         f"{[x for x in results if x.get('Field') == 'cast']} and should be {CHECK_TABLE_CAST[MYSQL]}")
+                                            f"{[x for x in results if x.get('Field') == 'cast']} and should be {CHECK_TABLE_CAST[MYSQL]}")
             if not encrypted:
                 raise DBTableFormatError(f"DB table '{self._table}' must have 3 columns (k, v, encrypted). 'encrypted' column returned "
-                                         f"{[x for x in results if x.get('Field') == 'encrypted']} and should be {CHECK_TABLE_ENCRYPTED[MYSQL]}")
+                                            f"{[x for x in results if x.get('Field') == 'encrypted']} and should be {CHECK_TABLE_ENCRYPTED[MYSQL]}")
             self._logger.debug(f"DB_CHECK: table: '{self._table}', OK")
             return True
+
         elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(CHECK_TABLE[SQLITE3].format(table=self._table))
-            rows = cursor.rowcount
-            results = cursor.fetchall()
-            cursor.close()
-            self._logger.debug(f"DB_CHECK: table: {self._table}, columns: {rows}, data: {results}")
-            if len(results) == 0:
-                # table doesn't exist, create it
-                self.create_table(self._table)
-                return self.check_table()
-            if len(results) != 4:
-                raise DBTableFormatError(f"MYSQL/MARIADB table '{self._table}' should have 4 columns and has {rows}")
-            k = v = encrypted = cast = False
             for row in results:
                 if row == CHECK_TABLE_K[SQLITE3]:
                     k = True
@@ -343,35 +349,26 @@ class ConfigManagerDB(ConfigDict):
     
     def _encrypted_format(self, key) -> int:
         ''' Return the integer associated to the encryption format for the key in the database '''
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            rows = cursor.execute(KEY_ENCRYPTED[MYSQL].format(table=self._table, key=key))
-            results = cursor.fetchall()
-            cursor.close()
-            if rows == 0:
-                raise DBNotFound
-            if rows != 1:
-                raise DBQueryError(f"Query for if key '{key}' is encrypted should return 1 row, recieved {rows}")
-            if results[0].get('encrypted', -1) not in ENCRYPTED_FORMATS:
-                raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
-            self._logger.debug(f"ENCRYPTED_FORMAT: Key '{key}' using {results[0].get('encrypted')} ({ENCRYPTED_FORMATS.get(results[0].get('encrypted', -1))})")
-            return results[0].get('encrypted', -1)
-        elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(KEY_ENCRYPTED[SQLITE3].format(table=self._table, key=key))
-            results = cursor.fetchall()
-            results = [dict(zip(('encrypted',), x)) for x in results]
-            cursor.close()
-            if len(results) == 0:
-                raise DBNotFound
-            if len(results) != 1:
-                raise DBQueryError(f"Query for if key '{key}' is encrypted should return 1 row, recieved {len(results)}")
-            if results[0].get('encrypted', -1) not in ENCRYPTED_FORMATS:
-                raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
-            self._logger.debug(f"ENCRYPTED_FORMAT: Key '{key}' using {results[0].get('encrypted')} ({ENCRYPTED_FORMATS.get(int(results[0].get('encrypted', 0)))})")
-            return int(results[0].get('encrypted', -1))
-
-        raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                cursor = self._db_conn.cursor()
+                rows = cursor.execute(KEY_ENCRYPTED[MYSQL].format(table=self._table, key=key))
+                results = cursor.fetchall()
+                cursor.close()
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(KEY_ENCRYPTED[SQLITE3].format(table=self._table, key=key))
+                results = [dict(zip(('encrypted',), x)) for x in cursor.fetchall()]
+                rows = len(results)
+                cursor.close()
+        if rows <= 0:
+            raise DBNotFound
+        if rows != 1:
+            raise DBQueryError(f"Query for if key '{key}' is encrypted should return 1 row, recieved {rows}")
+        if results[0].get('encrypted', -1) not in ENCRYPTED_FORMATS:
+            raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
+        self._logger.debug(f"ENCRYPTED_FORMAT: Key '{key}' using {results[0].get('encrypted')} ({ENCRYPTED_FORMATS.get(results[0].get('encrypted', -1))})")
+        return results[0].get('encrypted', -1)
 
     def is_encrypted(self, key) -> bool:
         ''' Check if the value for a key set is to be encrypted '''
@@ -402,70 +399,76 @@ class ConfigManagerDB(ConfigDict):
 
     def __len__(self) -> int:
         ''' Return the number of config items in the database '''
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                self._db_conn.ping(reconnect=True) # Ensure the connection is alive before querying the table length
+                cursor = self._db_conn.cursor()
+                rows = cursor.execute(TABLE_LENGTH[MYSQL].format(table=self._table))
+                results = cursor.fetchall()
+                cursor.close()
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(TABLE_LENGTH[SQLITE3].format(table=self._table))
+                results = cursor.fetchall()
+                rows = len(results)
+                cursor.close()
+            else:
+                raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+        if rows != 1:
+            raise DBQueryError(f"Table length expected to get 1 row but received {len(results)}")
+
         if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            rows = cursor.execute(TABLE_LENGTH[MYSQL].format(table=self._table))
-            results = cursor.fetchall()
-            cursor.close()
-            if rows != 1:
-                raise DBQueryError(f"Table length expected to get 1 row but received {rows}")
             if 'length' not in results[0]:
                 raise DBQueryError("Table length not returned in query.")
             return results[0].get('length', 0)
         elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(TABLE_LENGTH[SQLITE3].format(table=self._table))
-            results = cursor.fetchall()
-            cursor.close()
-            if len(results) != 1:
-                raise DBQueryError(f"Table length expected to get 1 row but received {len(results)}")
             return results[0][0] # pyright: ignore[reportArgumentType]
 
         raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
 
     def __delitem__(self, key: Any) -> None:
         ''' Delete the config value from the database for the requested config key '''
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            rows = cursor.execute(DEL_ITEM[MYSQL].format(database=self._db_conn.db.decode('utf-8'), table=self._table, k=key)) # type: ignore
-            if rows == 0:
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                self._db_conn.ping(reconnect=True) # Ensure the connection is alive before deleting an item
+                cursor = self._db_conn.cursor()
+                rows = cursor.execute(DEL_ITEM[MYSQL].format(database=self._db_conn.db.decode('utf-8'), table=self._table, k=key)) # type: ignore
+                if rows == 0:
+                    return
+                if rows != 1:
+                    self._db_conn.rollback()
+                    raise DBQueryError(f"Delete expected to affect 1 row but received {rows}")
+                self._db_conn.commit()
+                cursor.close()
                 return
-            if rows != 1:
-                self._db_conn.rollback()
-                raise DBQueryError(f"Delete expected to affect 1 row but received {rows}")
-            self._db_conn.commit()
-            cursor.close()
-            return
-        elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(DEL_ITEM[SQLITE3].format(table=self._table, k=key)) # type: ignore
-            self._db_conn.commit()
-            cursor.close()
-            return
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(DEL_ITEM[SQLITE3].format(table=self._table, k=key)) # type: ignore
+                self._db_conn.commit()
+                cursor.close()
+                return
 
         raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
 
     def __iter__(self) -> Iterable:
         ''' Return an iterator over the config keys '''
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            cursor.execute(GET_KEYS[MYSQL].format(table=self._table))
-            results = cursor.fetchall()
-            cursor.close()
-            for row in results:
-                yield row['k']
-            return
-        elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(GET_KEYS[SQLITE3].format(table=self._table))
-            results = cursor.fetchall()
-            results = [dict(zip(('k',), x)) for x in results]
-            cursor.close()
-            for row in results:
-                yield row['k']
-            return
-
-        raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+        # Collect keys while holding the lock, but yield only after releasing it. Yielding inside the
+        # lock deadlocks any consumer that calls back into this object (e.g. items(), repr(), debugger).
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                self._db_conn.ping(reconnect=True) # Ensure the connection is alive before iterating over the keys
+                cursor = self._db_conn.cursor()
+                cursor.execute(GET_KEYS[MYSQL].format(table=self._table))
+                keys = [row['k'] for row in cursor.fetchall()]
+                cursor.close()
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(GET_KEYS[SQLITE3].format(table=self._table))
+                keys = [row[0] for row in cursor.fetchall()]
+                cursor.close()
+            else:
+                raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
+        yield from keys
 
     def __repr__(self):
         return {key: value for key, value in self.items()}.__repr__()
@@ -487,62 +490,64 @@ class ConfigManagerDB(ConfigDict):
 
     def get(self, key: Any, default: Any = None, raise_not_found:bool=False) -> Any:
         ''' Return the value from the database for the requested config key, or the default value if the key is not found '''
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            rows = cursor.execute(GET_ITEM[MYSQL].format(table=self._table, k=key))
-            results = cursor.fetchall()
-            cursor.close()
-            self._logger.debug(f"GET_ITEM: results: {results}")
-            if rows == 0:
-                if raise_not_found:
-                    raise KeyError(key)
-                return default
-            if rows != 1:
-                raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {rows}")
-            if results[0].get('encrypted') == 0:
-                if results[0].get('cast') in CAST_TYPES:
-                    if results[0].get('cast') == 'dict':
-                        return ConfigDictDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
-                    elif results[0].get('cast') == 'list':
-                        return ConfigListDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
-                    return CAST_TYPES[results[0].get('cast', '')](results[0].get('v', None))
-                return results[0].get('v')
-            if results[0].get('encrypted') == 1:
-                if self._encryption_key is None:
-                    raise DBCryptoError(f"Key {key} is encrypted and no encryption key present.")
-                if results[0].get('cast') in CAST_TYPES:
-                    return CAST_TYPES[results[0].get('cast', '')](decrypt_data(results[0].get('v', ''), self._encryption_key))
-                return decrypt_data(results[0].get('v', ''), self._encryption_key)
-            raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
-        elif self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(GET_ITEM[SQLITE3].format(table=self._table, k=key))
-            results = cursor.fetchall()
-            results = [dict(zip(TABLE_COLUMNS, x)) for x in results]
-            cursor.close()
-            self._logger.debug(f"GET_ITEM: results: {results}")
-            if len(results) == 0:
-                if raise_not_found:
-                    raise KeyError(key)
-                return default
-            if len(results) != 1:
-                raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {len(results)}")
-            if results[0].get('encrypted') == 0:
-                if results[0].get('cast') in CAST_TYPES:
-                    if results[0].get('cast') == 'dict':
-                        return ConfigDictDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
-                    elif results[0].get('cast') == 'list':
-                        self._logger.debug(f"GET: {results[0].get('v','')}")
-                        return ConfigListDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
-                    return CAST_TYPES[results[0].get('cast', '')](results[0].get('v', None))
-                return results[0].get('v')
-            if results[0].get('encrypted') == 1:
-                if self._encryption_key is None:
-                    raise DBCryptoError(f"Key {key} is encrypted and no encryption key present.")
-                if results[0].get('cast') in CAST_TYPES:
-                    return CAST_TYPES[results[0].get('cast', '')](decrypt_data(results[0].get('v', ''), self._encryption_key))
-                return decrypt_data(results[0].get('v', ''), self._encryption_key)
-            raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                self._db_conn.ping(reconnect=True) # Ensure the connection is alive before getting an item
+                cursor = self._db_conn.cursor()
+                rows = cursor.execute(GET_ITEM[MYSQL].format(table=self._table, k=key))
+                results = cursor.fetchall()
+                cursor.close()
+                self._logger.debug(f"GET_ITEM: results: {results}")
+                if rows == 0:
+                    if raise_not_found:
+                        raise KeyError(key)
+                    return default
+                if rows != 1:
+                    raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {rows}")
+                if results[0].get('encrypted') == 0:
+                    if results[0].get('cast') in CAST_TYPES:
+                        if results[0].get('cast') == 'dict':
+                            return ConfigDictDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
+                        elif results[0].get('cast') == 'list':
+                            return ConfigListDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
+                        return CAST_TYPES[results[0].get('cast', '')](results[0].get('v', None))
+                    return results[0].get('v')
+                if results[0].get('encrypted') == 1:
+                    if self._encryption_key is None:
+                        raise DBCryptoError(f"Key {key} is encrypted and no encryption key present.")
+                    if results[0].get('cast') in CAST_TYPES:
+                        return CAST_TYPES[results[0].get('cast', '')](decrypt_data(results[0].get('v', ''), self._encryption_key))
+                    return decrypt_data(results[0].get('v', ''), self._encryption_key)
+                raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
+            elif self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(GET_ITEM[SQLITE3].format(table=self._table, k=key))
+                results = cursor.fetchall()
+                results = [dict(zip(TABLE_COLUMNS, x)) for x in results]
+                cursor.close()
+                self._logger.debug(f"GET_ITEM: results: {results}")
+                if len(results) == 0:
+                    if raise_not_found:
+                        raise KeyError(key)
+                    return default
+                if len(results) != 1:
+                    raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {len(results)}")
+                if results[0].get('encrypted') == 0:
+                    if results[0].get('cast') in CAST_TYPES:
+                        if results[0].get('cast') == 'dict':
+                            return ConfigDictDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
+                        elif results[0].get('cast') == 'list':
+                            self._logger.debug(f"GET: {results[0].get('v','')}")
+                            return ConfigListDB(results[0].get('v',''), key=results[0].get('k', ''), callback=self.set, encryption_key=self._encryption_key, log_level=self._log_level)
+                        return CAST_TYPES[results[0].get('cast', '')](results[0].get('v', None))
+                    return results[0].get('v')
+                if results[0].get('encrypted') == 1:
+                    if self._encryption_key is None:
+                        raise DBCryptoError(f"Key {key} is encrypted and no encryption key present.")
+                    if results[0].get('cast') in CAST_TYPES:
+                        return CAST_TYPES[results[0].get('cast', '')](decrypt_data(results[0].get('v', ''), self._encryption_key))
+                    return decrypt_data(results[0].get('v', ''), self._encryption_key)
+                raise DBQueryError(f"Query for if key '{key}' is encrypted returned {results[0].get('encrypted')}, supported options are {ENCRYPTED_FORMATS}")
         
         raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
 
@@ -571,29 +576,31 @@ class ConfigManagerDB(ConfigDict):
             if not self._encryption_key:
                 raise DBCryptoError(f"Cannot encrypt '{key}' using Fernet, no encryption key present.")
             value = encrypt_data(value, self._encryption_key)
-        if self._db_type == MYSQL:
-            cursor = self._db_conn.cursor()
-            cursor.execute(SET_ITEM[MYSQL].format(table=self._table, k=key, v=value, cast=cast_type, encrypted=encrypted_format))
-            rows = cursor.rowcount
-            cursor.close()
-            if rows == 0:
-                self._logger.debug(f"SET_ITEM: No update made for key '{key}'")
-            elif rows == 1:
-                self._logger.debug(f"SET_ITEM: key '{key}' inserted, encryption {encrypted_format}")
-            elif rows == 2:
-                self._logger.debug(f"SET_ITEM: key '{key}' updated, encryption {encrypted_format}")
-            else: # 2 for update, 1 for insert, 0 for no change
-                self._db_conn.rollback()
-                raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {rows}")
-            self._db_conn.commit()
-            return
-        if self._db_type == SQLITE3:
-            cursor = self._db_conn.cursor()
-            cursor.execute(SET_ITEM[SQLITE3].format(table=self._table, k=key, v=value, cast=cast_type, encrypted=encrypted_format))
-            cursor.close()
-            self._logger.debug(f"SET_ITEM: '{key}'")
-            self._db_conn.commit()
-            return
+
+        with self._db_lock:
+            if self._db_type == MYSQL:
+                cursor = self._db_conn.cursor()
+                cursor.execute(SET_ITEM[MYSQL].format(table=self._table, k=key, v=value, cast=cast_type, encrypted=encrypted_format))
+                rows = cursor.rowcount
+                cursor.close()
+                if rows == 0:
+                    self._logger.debug(f"SET_ITEM: No update made for key '{key}'")
+                elif rows == 1:
+                    self._logger.debug(f"SET_ITEM: key '{key}' inserted, encryption {encrypted_format}")
+                elif rows == 2:
+                    self._logger.debug(f"SET_ITEM: key '{key}' updated, encryption {encrypted_format}")
+                else: # 2 for update, 1 for insert, 0 for no change
+                    self._db_conn.rollback()
+                    raise DBQueryError(f"Set Item expected to update 1 row for {key} but received {rows}")
+                self._db_conn.commit()
+                return
+            if self._db_type == SQLITE3:
+                cursor = self._db_conn.cursor()
+                cursor.execute(SET_ITEM[SQLITE3].format(table=self._table, k=key, v=value, cast=cast_type, encrypted=encrypted_format))
+                cursor.close()
+                self._logger.debug(f"SET_ITEM: '{key}'")
+                self._db_conn.commit()
+                return
 
         raise ValueError(f"DB Type '{self._db_type}' not known. {SUPPORTED_DB_TYPES}")
 
